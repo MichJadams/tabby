@@ -1,0 +1,222 @@
+// Mode outlines, the status pill and radial menus (see gamepadLayer.service.ts)
+
+$shell-yellow: #f2c12e;
+$text-green: #3ecf8e;
+$tmux-red: #e5484d;
+
+@mixin pane-outline ($color) {
+    split-tab > .child {
+        // Only a slight fade: the outline marks the focused pane, the others stay readable
+        opacity: .85;
+
+        &.focused {
+            opacity: 1;
+
+            // A pseudo-element sits above the terminal canvas, unlike a border
+            &::after {
+                content: '';
+                position: absolute;
+                inset: 0;
+                border: 3px solid $color;
+                border-radius: 4px;
+                pointer-events: none;
+                z-index: 10;
+            }
+        }
+    }
+}
+
+body.tabby-gamepad-terminal {
+    @include pane-outline(var(--theme-primary, #4a9eff));
+}
+
+body.tabby-gamepad-shell {
+    @include pane-outline($shell-yellow);
+}
+
+body.tabby-gamepad-text {
+    @include pane-outline($text-green);
+}
+
+body.tabby-gamepad-tmux {
+    @include pane-outline($tmux-red);
+}
+
+.tabby-gamepad-indicator {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10001;
+    padding: 6px 16px;
+    border-radius: 16px;
+    background: var(--theme-primary, #4a9eff);
+    color: var(--theme-primary-fg, #fff);
+    font-size: 12px;
+    // Long hints wrap rather than run off a narrow window
+    width: max-content;
+    max-width: calc(100vw - 48px);
+    text-align: center;
+    box-shadow: rgba(0, 0, 0, .35) 0 4px 16px;
+    pointer-events: none;
+
+    &.shell {
+        background: $shell-yellow;
+        color: #1d1d1d;
+    }
+
+    &.text {
+        background: $text-green;
+        color: #0f2419;
+    }
+
+    &.tmux {
+        background: $tmux-red;
+        color: #fff;
+    }
+
+    &[hidden] {
+        display: none;
+    }
+}
+
+.tabby-gamepad-radial {
+    position: fixed;
+    left: 50%;
+    bottom: 48px;
+    transform: translateX(-50%);
+    z-index: 10000;
+    pointer-events: none;
+    filter: drop-shadow(rgba(0, 0, 0, .4) 0 6px 18px);
+
+    svg {
+        display: block;
+        max-width: calc(100vw - 16px);
+        max-height: calc(100vh - 96px);
+        overflow: visible;
+    }
+
+    .slice {
+        path {
+            fill: rgba(30, 30, 34, .88);
+            stroke: rgba(255, 255, 255, .08);
+            transition: fill .08s;
+        }
+
+        .slice-label {
+            fill: #e8e8e8;
+            // SVG text scales with the circle; undo that for small menus
+            font-size: calc(13px * var(--gp-text-scale, 1));
+        }
+
+        &.highlighted {
+            path {
+                fill: var(--gp-accent);
+            }
+
+            .slice-label {
+                fill: var(--gp-accent-text);
+                font-weight: 600;
+            }
+        }
+    }
+
+    &.dense .slice .slice-label {
+        font-size: calc(12px * var(--gp-text-scale, 1));
+    }
+
+    .hub {
+        fill: rgba(20, 20, 24, .95);
+        stroke: var(--gp-accent);
+        stroke-width: 2;
+    }
+
+    .hub-label {
+        fill: #fff;
+        font-size: calc(12px * var(--gp-text-scale, 1));
+        font-weight: 600;
+    }
+}
+
+.tabby-gamepad-grid {
+    position: fixed;
+    left: 50%;
+    bottom: 48px;
+    transform: translateX(-50%);
+    z-index: 10000;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 120px);
+    padding: 10px;
+    border-radius: 14px;
+    background: rgba(20, 20, 24, .95);
+    border: 2px solid var(--gp-accent);
+    box-shadow: rgba(0, 0, 0, .4) 0 6px 18px;
+    pointer-events: none;
+
+    .grid-header {
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 2px 6px 10px;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    .grid-count {
+        color: #aaa;
+        font-weight: normal;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .grid-body {
+        display: grid;
+        // Tiles hide overflow, which would otherwise let rows shrink below their text
+        grid-auto-rows: max-content;
+        min-height: 0;
+        gap: 6px;
+        overflow-y: auto;
+        scrollbar-width: none;
+    }
+
+    // Same tile look as the radial slices
+    .cell {
+        padding: 9px 10px;
+        border-radius: 8px;
+        background: rgba(30, 30, 34, .88);
+        border: 1px solid rgba(255, 255, 255, .08);
+        color: #e8e8e8;
+        font-size: 13px;
+        text-align: center;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        transition: background .08s;
+
+        &.highlighted {
+            background: var(--gp-accent);
+            color: var(--gp-accent-text);
+            font-weight: 600;
+        }
+
+        &.dimmed {
+            opacity: .45;
+            font-style: italic;
+        }
+    }
+    // One wide column, e.g. command history
+    &.list .cell {
+        padding: 6px 12px;
+        text-align: left;
+        font-family: var(--terminal-font, monospace), monospace;
+    }
+}
+
+// Start page entry picked with the D-pad
+start-page .list-group-item.tabby-gamepad-start-highlight {
+    position: relative;
+    z-index: 2;
+    box-shadow: inset 0 0 0 3px var(--theme-primary, #4a9eff);
+    background: rgba(74, 158, 255, .12);
+}

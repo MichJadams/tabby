@@ -1,0 +1,37 @@
+h3.mb-3 Gamepad
+
+h4 Speech to text (Deepgram)
+p.text-muted In text mode, hold View and speak; letting go types what you said at the cursor.
+
+.form-line
+    .header
+        .title Deepgram API key
+        .description
+            | Leave empty to use DEEPGRAM_API_KEY from Tabby's environment or your ~/.bashrc.
+            | A key typed here is saved in Tabby's config.yaml as plain text.
+    .input-group(style='width: 24em')
+        input.form-control(
+            [type]='showKey ? "text" : "password"',
+            placeholder='from DEEPGRAM_API_KEY',
+            [(ngModel)]='config.store.gamepad.deepgramApiKey',
+            (ngModelChange)='save()'
+        )
+        button.btn.btn-secondary((click)='showKey = !showKey')
+            i.fas([class.fa-eye]='!showKey', [class.fa-eye-slash]='showKey')
+
+.form-line
+    .header
+        .title Key in use
+    .text-muted(*ngIf='keySource === undefined') Checking…
+    .text-success(*ngIf='keySource') Found ({{keySource}})
+    .text-danger(*ngIf='keySource === null') No key found - paste one above or export DEEPGRAM_API_KEY
+
+.form-line
+    .header
+        .title Model
+        .description Deepgram model name, e.g. nova-3
+    input.form-control(
+        type='text',
+        [(ngModel)]='config.store.gamepad.deepgramModel',
+        (ngModelChange)='config.save()'
+    )
