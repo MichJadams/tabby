@@ -2,7 +2,7 @@
 import { NgModule } from '@angular/core'
 import { CommonModule } from '@angular/common'
 import { FormsModule } from '@angular/forms'
-import { ConfigProvider } from 'tabby-core'
+import TabbyCoreModule, { ConfigProvider } from 'tabby-core'
 import { SettingsTabProvider } from 'tabby-settings'
 
 import { GamepadSettingsTabComponent } from './components/gamepadSettingsTab.component'
@@ -15,6 +15,7 @@ import './styles.scss'
     imports: [
         CommonModule,
         FormsModule,
+        TabbyCoreModule,
     ],
     providers: [
         { provide: ConfigProvider, useClass: GamepadConfigProvider, multi: true },

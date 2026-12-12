@@ -220,3 +220,35 @@ start-page .list-group-item.tabby-gamepad-start-highlight {
     box-shadow: inset 0 0 0 3px var(--theme-primary, #4a9eff);
     background: rgba(74, 158, 255, .12);
 }
+
+// Rearrange (terminal mode): the pane being moved stands out from the other labels
+split-tab-pane-label.tabby-gamepad-moving .rearrange-label {
+    background: #3b82f6;
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, .6);
+}
+
+// Rearrange: the spot the pane would go to (Tabby's own highlight is faint, and
+// the window-edge zones sit half off-screen)
+split-tab-drop-zone.highlighted > div {
+    background: rgba(59, 130, 246, .75) !important;
+    border: 2px solid #fff !important;
+}
+
+// Terminal mode tab bar (hold LB): the strip lights up and the picked tab gets a thick outline
+body.tabby-gamepad-tabbar {
+    .tab-bar .tabs {
+        box-shadow: inset 0 -2px 0 var(--theme-primary, #4a9eff);
+    }
+
+    // Where letting go of LB will go
+    tab-header.tabby-gamepad-tab-highlight {
+        position: relative;
+        box-shadow: inset 0 0 0 3px var(--theme-primary, #4a9eff);
+        background: rgba(74, 158, 255, .18);
+    }
+
+    // The panes aren't what the controller drives right now
+    split-tab > .child.focused::after {
+        opacity: .35;
+    }
+}

@@ -102,6 +102,8 @@ export class SSHSession {
     ssh: russh.SSHClient|russh.AuthenticatedSSHClient
     sftp?: russh.SFTP
     forwardedPorts: ForwardedPort[] = []
+    /** Remote forwards served inside Tabby (e.g. tabby-gamepad) rather than by a local socket; by bound port */
+    private remoteForwardHandlers = new Map<number, (channel: russh.Channel) => void>()
     jumpChannel: russh.NewChannel|null = null
     savedPassword?: string
     get serviceMessage$ (): Observable<string> { return this.serviceMessage }
@@ -526,6 +528,12 @@ export class SSHSession {
 
             const channel = await this.ssh.activateChannel(event.channel)
 
+            const handler = this.remoteForwardHandlers.get(event.targetPort)
+            if (handler) {
+                handler(channel)
+                return
+            }
+
             const forward = this.forwardedPorts.find(x => x.port === event.targetPort && x.host === event.targetAddress)
             if (!forward) {
                 this.emitServiceMessage(colors.bgRed.black(' X ') + ` Rejected incoming forwarded connection for unrecognized port ${event.targetAddress}:${event.targetPort}`)
@@ -860,6 +868,20 @@ export class SSHSession {
             this.logger.info(`Forwarded ${fw}`)
             this.forwardedPorts.push(fw)
         }
+    }
+
+    /**
+     * Ask the server to listen on host:port and hand each connection to `handler`
+     * as a channel. Resolves with the bound port. Not shown in the port forward list.
+     */
+    async addRemoteForwardHandler (host: string, port: number, handler: (channel: russh.Channel) => void): Promise<number> {
+        if (!(this.ssh instanceof russh.AuthenticatedSSHClient)) {
+            throw new Error('Cannot add remote port forward before auth')
+        }
+        const bound = await this.ssh.forwardTCPPort(host, port) || port
+        this.remoteForwardHandlers.set(bound, handler)
+        this.logger.info(`Remote forward ${host}:${bound} handled in-process`)
+        return bound
     }
 
     async removePortForward (fw: ForwardedPort): Promise<void> {

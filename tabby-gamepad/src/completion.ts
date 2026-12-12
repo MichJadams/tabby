@@ -1,8 +1,9 @@
-import { ChildProcess, spawn } from 'child_process'
+import { HelperProcess, ShellTarget } from './target'
 
 /**
  * Tab completion from a background PowerShell, via TabExpansion2 - the same
- * engine PSReadLine's Tab uses. It loads the user's profile, so native
+ * engine PSReadLine's Tab uses. It runs where the pane's shell runs (see
+ * target.ts): on an SSH host it completes that host's files and commands. It loads the user's profile, so native
  * completers registered there (Register-ArgumentCompleter -Native, e.g.
  * from `rustup completions powershell`) apply. Completers registered by
  * hand inside an interactive session are not visible to it.
@@ -14,6 +15,8 @@ import { ChildProcess, spawn } from 'child_process'
 const MARKER = '@@tabby-gamepad@@'
 const MAX_MATCHES = 1000
 const TIMEOUT_MS = 15000
+/** Remote: an SSH login and PowerShell starting up on the host come first */
+const REMOTE_TIMEOUT_MS = 30000
 
 const SCRIPT = `
 $ProgressPreference = 'SilentlyContinue'
@@ -165,12 +168,13 @@ interface Reply extends Partial<CompletionResult> {
 }
 
 export class PowerShellCompleter {
-    private process: ChildProcess|null = null
+    private process: HelperProcess|null = null
     private stdout = ''
     private nextId = 1
     private pending = new Map<number, { resolve: (reply: Reply) => void, reject: (err: Error) => void }>()
 
-    constructor (public readonly executable: string) { }
+    /** @param executable PowerShell on the target (the pane's own when local, `pwsh` on hosts) */
+    constructor (public readonly target: ShellTarget, public readonly executable: string) { }
 
     /** Starts the helper ahead of time so the first completion is quick */
     warmUp (): void {
@@ -211,8 +215,8 @@ export class PowerShellCompleter {
         const reply = await new Promise<Reply>((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pending.delete(id)
-                reject(new Error('PowerShell did not answer in time'))
-            }, TIMEOUT_MS)
+                reject(new Error(`PowerShell${this.where()} did not answer in time`))
+            }, this.target.host ? REMOTE_TIMEOUT_MS : TIMEOUT_MS)
             this.pending.set(id, {
                 resolve: r => {
                     clearTimeout(timer)
@@ -223,7 +227,7 @@ export class PowerShellCompleter {
                     reject(e)
                 },
             })
-            process.stdin!.write(JSON.stringify({ ...payload, id }) + '\n')
+            process.write(JSON.stringify({ ...payload, id }) + '\n')
         })
         if (reply.error) {
             throw new Error(reply.error)
@@ -236,17 +240,23 @@ export class PowerShellCompleter {
         this.process = null
     }
 
-    private ensureProcess (): ChildProcess {
+    private where (): string {
+        return this.target.host ? ` on ${this.target.host}` : ''
+    }
+
+    private ensureProcess (): HelperProcess {
         if (this.process) {
             return this.process
         }
-        const child = spawn(this.executable, ['-NoLogo', '-NonInteractive', '-Command', SCRIPT], {
-            stdio: ['pipe', 'pipe', 'ignore'],
-        })
-        child.stdout!.setEncoding('utf-8')
-        child.stdout!.on('data', (chunk: string) => this.onData(chunk))
-        const onGone = (reason: string) => {
-            const error = new HelperGoneError(reason)
+        // Encoded (base64 UTF-16) so the script reaches a remote pwsh intact through any login shell
+        const encoded = Buffer.from(SCRIPT, 'utf16le').toString('base64')
+        const child = this.target.spawn([this.executable, '-NoLogo', '-NonInteractive', '-EncodedCommand', encoded])
+        child.onData(chunk => this.onData(chunk))
+        child.onExit((code, reason) => {
+            // 127: the login shell there couldn't find pwsh; retrying won't help
+            const error = code === 127
+                ? new Error(`${this.executable} isn't installed${this.where() || ' here'}`)
+                : new HelperGoneError(`PowerShell helper${this.where()}: ${reason}`)
             if (this.process === child) {
                 this.process = null
             }
@@ -255,9 +265,7 @@ export class PowerShellCompleter {
                 reject(error)
             }
             this.pending.clear()
-        }
-        child.on('exit', code => onGone(`PowerShell helper exited (${code})`))
-        child.on('error', err => onGone(`Could not start ${this.executable}: ${err.message}`))
+        })
         this.process = child
         return child
     }

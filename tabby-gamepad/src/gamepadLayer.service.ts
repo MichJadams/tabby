@@ -1,5 +1,5 @@
 import { Injectable, NgZone } from '@angular/core'
-import { AppService, CommandService, ConfigService, PlatformService, ProfilesService, SplitTabComponent } from 'tabby-core'
+import { AppService, BaseTabComponent, CommandService, ConfigService, PlatformService, ProfilesService, SplitTabComponent } from 'tabby-core'
 import { BaseTerminalTabComponent } from 'tabby-terminal'
 
 import { ClipboardHistory, clipLabel } from './clipboardHistory'
@@ -9,8 +9,11 @@ import { Direction, GridMenu } from './gridMenu'
 import { RadialMenu } from './radialMenu'
 import { MenuNode, SHELL_MENU } from './menus'
 import { readHistoryFile, readPaneCommands } from './history'
-import { SSHLike, SplitDirection, TmuxControl, cleanSessionName, findLocalTmuxClient, installCommand, killSession, listSessions, localTmuxControl, localTmuxInstalled, remoteTmuxControl, remoteTmuxInstalled, renameSession, screenShowsTmux, selectPane, splitPane, switchSession, toggleZoom } from './tmux'
+import { SplitDirection, TmuxControl, cleanSessionName, findLocalTmuxClient, installCommand, killSession, listSessions, localTmuxControl, localTmuxInstalled, remoteTmuxControl, remoteTmuxInstalled, renameSession, screenShowsTmux, selectPane, splitPane, switchSession, toggleZoom } from './tmux'
+import { SSHLike, ShellTarget, resolveTarget } from './target'
 import { buildPathMenu, readShellPath } from './pathMenu'
+import { Rearrange } from './rearrange'
+import { SSHGamepadForwarder } from './sshForward'
 
 /*
  * Gamepad layer. Only reacts while the Tabby window has focus.
@@ -22,12 +25,22 @@ import { buildPathMenu, readShellPath } from './pathMenu'
  * Terminal (blue outline) - pane control
  *   left stick  → move focus to the neighbouring pane (one step per flick)
  *   D-pad       → split the focused pane, new pane on that side
- *   LT + D-pad  → expand the focused pane that way (hold to keep growing)
+ *   LT          → pane tools menu:
+ *     Expand    → D-pad grows the focused pane that way (hold to keep growing),
+ *                 stick moves to another pane, B or LT done
+ *     Rearrange → Tabby's Ctrl+Shift view for the focused pane: D-pad walks the
+ *                 places it can go (the window's outer edges give a full-height /
+ *                 full-width pane), LB/RB cycle through them all, A moves it, B cancels
  *   Y           → zoom: the focused pane fills the tab (again to restore)
  *   B           → this pane's command history, newest at the bottom; A types one, B closes
  *   X           → close the focused pane
  *   RT          → Enter in the focused pane
- *   LB / RB     → previous / next tab
+ *   hold LB     → tab bar: the tab strip lights up and the current tab is outlined, then
+ *     left stick / D-pad left/right → move the outline (hold to keep going, wraps)
+ *     A         → new tab (default profile); the outline moves to it
+ *     X         → "Close tab?" for the outlined tab; A closes it, B keeps it
+ *     B         → cancel: stay on the current tab
+ *     release LB → switch to the outlined tab
  *   A           → Profiles & connections (grouped as in settings); A again opens one in a new tab
  *
  * Shell (yellow outline) - build commands
@@ -36,6 +49,8 @@ import { buildPathMenu, readShellPath } from './pathMenu'
  *   D-pad left  → aliases (Get-Alias)
  *   D-pad up    → functions, grouped by session/$PROFILE and module
  *   X           → tab completions for the text on the prompt line (see completion.ts)
+ *   LT          → accept the grey inline suggestion after the cursor (PSReadLine's
+ *                 prediction from history; fish / zsh-autosuggestions work the same way)
  *   RB          → Enter (same as text mode)
  *   In a menu: A opens a submenu / types the entry, B goes back.
  *
@@ -47,6 +62,7 @@ import { buildPathMenu, readShellPath } from './pathMenu'
  *   B                → backspace, or delete the selection
  *   X / Y            → copy the selection / clipboard history (A pastes)
  *   hold View        → push to talk: Deepgram speech to text, typed at the cursor on release
+ *                      (in pass through too: pasted into the focused pane, see pasteIntoPane)
  *
  * tmux (red outline) - checks the focused pane (local: its processes;
  *   SSH: tmux's screen) every 1.5 s. No tmux: a New button (A starts tmux in
@@ -57,7 +73,10 @@ import { buildPathMenu, readShellPath } from './pathMenu'
  *   (zoom toggle) · A → sessions (A switches to one, B closes).
  *
  * Pass through (no outline, on Start) - the layer ignores everything except Start, so
- *   apps reading the controller themselves get it uncontested
+ *   apps reading the controller themselves get it uncontested. In an SSH pane the
+ *   controller is also streamed to the remote (see sshForward.ts), so Neovim there
+ *   can read it as if the controller were plugged in on that machine. Start
+ *   presses go to every remote, so their pause state flips in step with ours.
  *
  * Menus other than the mode picker are grids: left stick or D-pad steps, hold to
  * repeat (it speeds up).
@@ -137,6 +156,13 @@ const MODE_CLASSES: Record<Mode, string|null> = {
     tmux: 'tabby-gamepad-tmux',
     passthrough: null,
 }
+
+/** Body class while terminal mode's tab bar (LB) is active */
+const TAB_BAR_CLASS = 'tabby-gamepad-tabbar'
+/** The tab header the stick has moved to while LB is held */
+const TAB_HIGHLIGHT_CLASS = 'tabby-gamepad-tab-highlight'
+/** Root label of the close confirmation, so the pill can show its own hint */
+const CLOSE_TAB_MENU = 'Close tab?'
 
 const START_PAGE_ENTRIES = 'start-page .list-group-item'
 const START_PAGE_HIGHLIGHT = 'tabby-gamepad-start-highlight'
@@ -252,7 +278,17 @@ export class GamepadLayerService {
     /** One-off message shown in the pill until the next state change */
     private notice: string|null = null
     private noticeTimer: any = null
-    private completer: PowerShellCompleter|null = null
+    /** One background PowerShell per place panes run (this machine, each SSH connection) */
+    private completers = new Map<string, PowerShellCompleter>()
+    /** Terminal mode: Expand or Rearrange, picked from the LT menu, until B */
+    private paneTool: 'expand' | Rearrange | null = null
+    /** Terminal mode: LB is held, so control is on the tab strip */
+    private tabBar = false
+    /** The outlined tab (switched to when LB is let go), and where it was, for when it closes */
+    private tabHighlight: BaseTabComponent|null = null
+    private tabHighlightIndex = 0
+    /** A: new tab requested with this many tabs open; outline it once it appears */
+    private tabBarNewFrom: number|null = null
 
     private picker: RadialMenu|null = null
     private rightStickCentred = true
@@ -264,9 +300,9 @@ export class GamepadLayerService {
         quietUntil: number
         running: boolean|null
         installed: boolean|null
-        /** Where the pane's shell runs */
+        /** Where the pane's shell runs; host is null when that's here */
         host: string|null
-        ssh: SSHLike|null
+        target: ShellTarget|null
         /** Local panes: the tmux client process, so commands reach the right client */
         clientPid: number|null
         shellPid: number|null
@@ -274,8 +310,14 @@ export class GamepadLayerService {
         control: TmuxControl|null
     } = this.freshTmuxState()
 
+    /** Streams the controller to remote programs over the focused pane's SSH connection */
+    private sshForwarder = new SSHGamepadForwarder(
+        () => this.config.store.gamepad.sshForwardPort,
+        (message, error) => error ? console.warn(message, error) : console.info(message),
+    )
+
     /** "Is tmux installed" answers per local shell PID or SSH connection */
-    private tmuxInstalled = new Map<unknown, { installed: boolean, at: number }>()
+    private tmuxInstalled = new Map<string, { installed: boolean, at: number }>()
     /** The mode to go back to when Start turns pass through off */
     private modeBeforePassThrough: Mode = 'off'
     /** Open menu levels, root first */
@@ -335,8 +377,9 @@ export class GamepadLayerService {
     private tick = (now: number): void => {
         requestAnimationFrame(this.tick)
         const focused = document.hasFocus()
+        const pads = navigator.getGamepads()
 
-        for (const pad of navigator.getGamepads()) {
+        for (const pad of pads) {
             if (!pad) {
                 continue
             }
@@ -346,6 +389,17 @@ export class GamepadLayerService {
             if (focused) {
                 this.handle(snapshot, now)
             }
+        }
+
+        if (this.config.store.gamepad.sshForward) {
+            const ssh = (this.focusedTerminal()?.session as any)?.ssh
+            this.sshForwarder.update(
+                now,
+                pads.find(p => p) ?? null,
+                SSHGamepadForwarder.supports(ssh) ? ssh : null,
+                focused,
+                this.mode === 'passthrough',
+            )
         }
     }
 
@@ -388,6 +442,12 @@ export class GamepadLayerService {
             return
         }
         if (this.mode === 'passthrough') {
+            // View stays Tabby's even here: push to talk, pasted into the
+            // focused pane, so an app (Neovim, local or over SSH) receives the
+            // words as a paste rather than as keystrokes it would run
+            if (pad.pressed(BTN_VIEW) && !this.talk && this.config.store.gamepad?.passThroughDictation !== false) {
+                this.startTalking(text => this.pasteIntoPane(text), 'paste it')
+            }
             return
         }
 
@@ -425,6 +485,9 @@ export class GamepadLayerService {
 
         // Tabby shows its start page when no tabs are open
         if (this.app.tabs.length === 0) {
+            if (this.tabBar) {
+                this.setTabBar(false)
+            }
             this.handleStartPage(pad)
             return
         }
@@ -490,6 +553,11 @@ export class GamepadLayerService {
     }
 
     private handleTerminalMode (pad: PadSnapshot, now: number): void {
+        // Checked first: letting go of LB must always end the tab bar, even mid-confirmation
+        if (this.tabBar) {
+            this.handleTabBar(pad, now)
+            return
+        }
         if (pad.pressed(BTN_RT)) {
             // Enter in the focused pane, as in shell mode; an open history menu closes
             this.closeMenu()
@@ -501,28 +569,29 @@ export class GamepadLayerService {
             this.handleMenu(this.menu, pad, now)
             return
         }
-        if (pad.held(BTN_LT)) {
-            // LT + D-pad: push the focused pane's edge out that way (hold to keep going)
-            for (const [button, direction] of DPAD_DIRECTIONS) {
-                if (this.repeat(`expand-${direction}`, pad.held(button), now)) {
-                    this.expandPane(direction)
-                }
-            }
-        } else {
-            for (const [button, hotkey] of [
-                [BTN_DPAD_DOWN, 'split-bottom'],
-                [BTN_DPAD_LEFT, 'split-left'],
-                [BTN_DPAD_RIGHT, 'split-right'],
-                [BTN_DPAD_UP, 'split-top'],
-            ] as [number, string][]) {
-                if (pad.pressed(button)) {
-                    this.runHotkey(hotkey)
-                }
+        if (this.paneTool) {
+            this.handlePaneTool(pad, now)
+            return
+        }
+        if (pad.pressed(BTN_LB)) {
+            this.setTabBar(true)
+            return
+        }
+        if (pad.pressed(BTN_LT)) {
+            this.openPaneToolsMenu()
+            return
+        }
+        for (const [button, hotkey] of [
+            [BTN_DPAD_DOWN, 'split-bottom'],
+            [BTN_DPAD_LEFT, 'split-left'],
+            [BTN_DPAD_RIGHT, 'split-right'],
+            [BTN_DPAD_UP, 'split-top'],
+        ] as [number, string][]) {
+            if (pad.pressed(button)) {
+                this.runHotkey(hotkey)
             }
         }
         for (const [button, hotkey] of [
-            [BTN_LB, 'previous-tab'],
-            [BTN_RB, 'next-tab'],
             [BTN_X, 'close-pane'],
             // Toggles: the focused pane fills the tab, or the layout comes back
             [BTN_Y, 'pane-maximize'],
@@ -544,6 +613,111 @@ export class GamepadLayerService {
         }
     }
 
+    private setTabBar (on: boolean): void {
+        this.tabBar = on
+        this.tabBarNewFrom = null
+        if (on) {
+            this.tabHighlight = this.app.activeTab
+            this.tabHighlightIndex = Math.max(0, this.app.tabs.indexOf(this.app.activeTab!))
+        } else {
+            this.tabHighlight = null
+            if (this.menu && this.menuPath[0]?.label === CLOSE_TAB_MENU) {
+                this.closeMenu()
+            }
+        }
+        document.body.classList.toggle(TAB_BAR_CLASS, on)
+        this.paintTabHighlight()
+        this.updateIndicator()
+    }
+
+    /** Outline the highlighted tab's header (tab-header elements follow app.tabs order) */
+    private paintTabHighlight (): void {
+        const index = this.tabHighlight ? this.app.tabs.indexOf(this.tabHighlight) : -1
+        document.querySelectorAll('tab-header').forEach((header, i) => {
+            header.classList.toggle(TAB_HIGHLIGHT_CLASS, i === index)
+        })
+    }
+
+    /** Keeps the outline on an open tab: a new one from A, or a neighbour of a closed one */
+    private syncTabHighlight (): void {
+        const tabs = this.app.tabs
+        if (this.tabBarNewFrom !== null && tabs.length > this.tabBarNewFrom) {
+            this.tabBarNewFrom = null
+            this.tabHighlight = this.app.activeTab
+        }
+        if (!this.tabHighlight || !tabs.includes(this.tabHighlight)) {
+            this.tabHighlight = tabs[Math.min(this.tabHighlightIndex, tabs.length - 1)] ?? null
+        }
+        this.tabHighlightIndex = Math.max(0, tabs.indexOf(this.tabHighlight!))
+    }
+
+    /** Terminal mode while LB is held: the stick moves the outline, A adds a tab, X closes one */
+    private handleTabBar (pad: PadSnapshot, now: number): void {
+        this.syncTabHighlight()
+        if (!pad.held(BTN_LB)) {
+            const target = this.tabHighlight
+            this.setTabBar(false)
+            if (target) {
+                this.zone.run(() => this.app.selectTab(target))
+            }
+            return
+        }
+        if (this.menu) {
+            // "Close tab?": A closes, B keeps it; the outline stays put meanwhile
+            this.handleMenu(this.menu, pad, now)
+            this.paintTabHighlight()
+            return
+        }
+        if (pad.pressed(BTN_B)) {
+            // Cancel: stay where we are. LB has to be let go and pressed again to come back
+            this.setTabBar(false)
+            return
+        }
+        const tabs = this.app.tabs
+        const left = pad.direction === 'left' || pad.held(BTN_DPAD_LEFT)
+        const right = pad.direction === 'right' || pad.held(BTN_DPAD_RIGHT)
+        let step = 0
+        if (this.repeat('tabbar-left', left && !right, now)) {
+            step = -1
+        }
+        if (this.repeat('tabbar-right', right && !left, now)) {
+            step = 1
+        }
+        if (step && tabs.length) {
+            this.tabHighlightIndex = (this.tabHighlightIndex + step + tabs.length) % tabs.length
+            this.tabHighlight = tabs[this.tabHighlightIndex]
+        }
+        if (pad.pressed(BTN_A)) {
+            this.tabBarNewFrom = tabs.length
+            this.runHotkey('new-tab')
+        } else if (pad.pressed(BTN_X) && this.tabHighlight) {
+            this.confirmCloseTab(this.tabHighlight)
+        }
+        this.paintTabHighlight()
+        // The tab count in the pill follows tabs opening, closing and moving
+        this.updateIndicator()
+    }
+
+    private confirmCloseTab (tab: BaseTabComponent): void {
+        if (tab.effectivelyPinned) {
+            this.showNotice('This tab is pinned · unpin it to close it')
+            return
+        }
+        const title = tab.customTitle || tab.title
+        this.openMenu([{
+            label: CLOSE_TAB_MENU,
+            title: title ? `Close tab “${title}”?` : CLOSE_TAB_MENU,
+            children: [{
+                label: 'Close tab',
+                // This prompt is the confirmation, so Tabby's own "still running" dialog
+                // (which the controller can't answer) is skipped
+                action: () => this.zone.run(() => {
+                    this.app.closeTab(tab, false).catch(err => console.error('[gamepad] could not close tab', err))
+                }),
+            }],
+        }])
+    }
+
     private handleShellMode (pad: PadSnapshot, now: number): void {
         if (pad.pressed(BTN_RB)) {
             // Enter runs the line; a menu left open would offer stale choices
@@ -563,6 +737,8 @@ export class GamepadLayerService {
                 this.openFunctionMenu()
             } else if (pad.pressed(BTN_X)) {
                 this.openCompletions()
+            } else if (pad.pressed(BTN_LT)) {
+                this.acceptSuggestion()
             }
             return
         }
@@ -742,6 +918,88 @@ export class GamepadLayerService {
         this.talk = null
     }
 
+    private openPaneToolsMenu (): void {
+        this.openMenu([{
+            label: 'Panes',
+            title: 'Pane tools',
+            children: [
+                { label: 'Expand', action: () => this.startPaneTool('expand') },
+                { label: 'Rearrange', action: () => this.startPaneTool('rearrange') },
+            ],
+        }])
+    }
+
+    private async startPaneTool (tool: 'expand' | 'rearrange'): Promise<void> {
+        this.endPaneTool()
+        if (tool === 'expand') {
+            this.paneTool = 'expand'
+            this.updateIndicator()
+            return
+        }
+        const rearrange = await this.zone.run(() => Rearrange.start(this.app))
+        if (typeof rearrange === 'string') {
+            this.showNotice(rearrange)
+        } else if (this.mode !== 'terminal' || this.paneTool) {
+            // Something else happened while a zoomed pane settled
+            rearrange.end()
+        } else {
+            this.paneTool = rearrange
+            this.updateIndicator()
+        }
+    }
+
+    private endPaneTool (): void {
+        if (this.paneTool instanceof Rearrange) {
+            const rearrange = this.paneTool
+            this.zone.run(() => rearrange.end())
+        }
+        this.paneTool = null
+        this.updateIndicator()
+    }
+
+    private handlePaneTool (pad: PadSnapshot, now: number): void {
+        const tool = this.paneTool
+        if (pad.pressed(BTN_B) || tool === 'expand' && pad.pressed(BTN_LT)) {
+            this.endPaneTool()
+            return
+        }
+        if (tool === 'expand') {
+            for (const [button, direction] of DPAD_DIRECTIONS) {
+                if (this.repeat(`expand-${direction}`, pad.held(button), now)) {
+                    this.expandPane(direction)
+                }
+            }
+            if (pad.flick) {
+                this.runHotkey(`pane-nav-${pad.flick}`)
+            }
+            return
+        }
+        if (!tool?.valid) {
+            // The tab or its panes changed under us
+            this.endPaneTool()
+            return
+        }
+        for (const [button, direction] of DPAD_DIRECTIONS) {
+            if (this.repeat(`rearrange-${direction}`, pad.held(button), now)) {
+                tool.move(direction)
+            }
+        }
+        if (pad.flick) {
+            tool.move(pad.flick)
+        }
+        if (pad.pressed(BTN_LB)) {
+            tool.cycle(-1)
+        }
+        if (pad.pressed(BTN_RB)) {
+            tool.cycle(1)
+        }
+        if (pad.pressed(BTN_A)) {
+            this.paneTool = null
+            this.zone.run(() => tool.drop())
+            this.updateIndicator()
+        }
+    }
+
     /**
      * Grows the focused pane on one side, taking the room from its neighbour
      * there. Tabby's own resize (pane-increase-*) can't pick a side, so this
@@ -858,7 +1116,7 @@ export class GamepadLayerService {
     }
 
     private freshTmuxState (): GamepadLayerService['tmux'] {
-        return { checking: false, checkedAt: 0, quietUntil: 0, running: null, installed: null, host: null, ssh: null, clientPid: null, shellPid: null, control: null }
+        return { checking: false, checkedAt: 0, quietUntil: 0, running: null, installed: null, host: null, target: null, clientPid: null, shellPid: null, control: null }
     }
 
     private handleTmuxMode (pad: PadSnapshot, now: number): void {
@@ -908,8 +1166,8 @@ export class GamepadLayerService {
             if (!state.control) {
                 if (state.clientPid && state.shellPid) {
                     state.control = await localTmuxControl(state.clientPid, state.shellPid)
-                } else if (state.ssh) {
-                    state.control = await remoteTmuxControl(state.ssh)
+                } else if (state.target && state.target.kind !== 'local') {
+                    state.control = await remoteTmuxControl(state.target)
                 }
             }
             if (!state.control) {
@@ -988,11 +1246,9 @@ export class GamepadLayerService {
         state.checking = true
         try {
             const terminal = this.focusedTerminal()
-            const session: any = terminal?.session
             const pid = await this.focusedShellPID()
-            const ssh: SSHLike|null = typeof session?.ssh?.openExecChannel === 'function' ? session.ssh : null
-            const key: unknown = pid ?? ssh
-            if (pid) {
+            const target = await this.focusedTarget()
+            if (target?.kind === 'local' && pid) {
                 const clientPid = await findLocalTmuxClient(pid)
                 if (clientPid !== state.clientPid || pid !== state.shellPid) {
                     state.control = null
@@ -1000,20 +1256,22 @@ export class GamepadLayerService {
                 state.clientPid = clientPid
                 state.shellPid = pid
                 state.running = clientPid !== null
-                state.host = null
-            } else if (ssh) {
+            } else if (target) {
+                // The host's processes can't be tied to this pane: go by what's on screen
                 const xterm = (terminal?.frontend as any)?.xterm
-                if (ssh !== state.ssh) {
+                if (target.key !== state.target?.key) {
                     state.control = null
                 }
                 state.clientPid = null
                 state.shellPid = null
                 state.running = xterm ? screenShowsTmux(xterm) : null
-                state.host = session.ssh.profile?.options?.host ?? 'the SSH host'
             } else {
                 state.running = null
             }
-            state.ssh = ssh
+            state.target = target
+            state.host = target?.host ?? null
+            // Local: per shell, since each pane's PATH decides; remote: per connection
+            const key = target ? target.kind === 'local' ? `local:${pid}` : target.key : null
 
             if (key && !state.running) {
                 const cached = this.tmuxInstalled.get(key)
@@ -1021,7 +1279,7 @@ export class GamepadLayerService {
                 if (cached && Date.now() - cached.at < ttl) {
                     state.installed = cached.installed
                 } else {
-                    state.installed = ssh ? await remoteTmuxInstalled(ssh) : await localTmuxInstalled(await readShellPath(pid))
+                    state.installed = target!.kind === 'local' ? await localTmuxInstalled(await readShellPath(pid)) : await remoteTmuxInstalled(target!)
                     this.tmuxInstalled.set(key, { installed: state.installed, at: Date.now() })
                     if (state.installed) {
                         // Just finished installing: no need to wait out the quiet period
@@ -1084,7 +1342,10 @@ export class GamepadLayerService {
     /** Types the install command for the pane's system (sudo may ask for a password there) */
     private async installTmux (): Promise<void> {
         this.showNotice('Finding the package manager…')
-        const command = await installCommand(this.tmux.ssh)
+        if (!this.tmux.target) {
+            return
+        }
+        const command = await installCommand(this.tmux.target)
         if (!command) {
             this.showNotice(`No known package manager ${this.tmux.host ? 'on ' + this.tmux.host : 'here'} · install tmux by hand`)
             return
@@ -1194,22 +1455,27 @@ export class GamepadLayerService {
 
     private setMode (mode: Mode): void {
         this.mode = mode
+        this.endPaneTool()
+        this.setTabBar(false)
         this.tmux = this.freshTmuxState()
         // A message from the previous mode doesn't belong to this one
         this.notice = null
         this.selectionAnchor = null
         this.selectedText = ''
         this.cancelTalking()
-        if (mode === 'text') {
+        if (mode === 'text' || mode === 'passthrough') {
             // Looks the key up now (an interactive bash, the first time) so View starts quickly
             resolveApiKey(this.config.store.gamepad?.deepgramApiKey).catch(() => null)
         }
         if (mode === 'shell') {
-            this.getCompleter().warmUp()
+            // Starts the helper for wherever this pane runs (here or its SSH host) ahead of the first X
+            this.getCompleter().then(c => c?.warmUp(), () => null)
         }
         if (mode === 'passthrough') {
             this.clearStartPage()
-            this.showNotice('PASS THROUGH · controller goes to your apps · Start: back')
+            this.showNotice(this.config.store.gamepad?.passThroughDictation !== false
+                ? 'PASS THROUGH · controller goes to your apps · hold View: dictate · Start: back'
+                : 'PASS THROUGH · controller goes to your apps · Start: back')
         }
         this.closeMenu()
         for (const className of Object.values(MODE_CLASSES)) {
@@ -1330,6 +1596,15 @@ export class GamepadLayerService {
             text = this.talk.finished
                 ? `🎙 Transcribing… ${heard}`
                 : `🎙 Listening… ${heard || 'speak now'} · release View to ${this.talk.purpose}`
+        } else if (this.mode === 'terminal' && this.paneTool === 'expand') {
+            text = this.notice ?? 'Expand · D-pad: grow the pane that way · stick: other pane · B / LT: done'
+        } else if (this.mode === 'terminal' && this.paneTool instanceof Rearrange) {
+            text = this.notice ?? `Rearrange “${this.paneTool.moving.title}” · D-pad: pick a spot · LB/RB: cycle (${this.paneTool.count}) · A: move here · B: cancel`
+        } else if (this.mode === 'terminal' && this.tabBar) {
+            const confirming = this.menu && this.menuPath[0]?.label === CLOSE_TAB_MENU
+            text = this.notice ?? (confirming
+                ? 'A: close the tab · B: keep it'
+                : `Tabs (${this.tabHighlightIndex + 1} / ${this.app.tabs.length}) · stick: pick · A: new tab · X: close tab · B: cancel · release LB: go`)
         } else if (this.mode === 'tmux') {
             const sessions = this.menu && this.menuPath[0]?.label === 'Sessions'
             text = this.notice ?? (sessions ? 'A enter · X kill · hold View and say a new name: rename · B close' : null)
@@ -1340,7 +1615,9 @@ export class GamepadLayerService {
             text = this.notice
         }
         indicator.hidden = text === null
-        indicator.textContent = text ?? ''
+        if (indicator.textContent !== (text ?? '')) {
+            indicator.textContent = text ?? ''
+        }
         indicator.classList.toggle('shell', accent === 'shell')
         indicator.classList.toggle('text', accent === 'text')
         indicator.classList.toggle('tmux', accent === 'tmux')
@@ -1377,15 +1654,50 @@ export class GamepadLayerService {
         }, 4000)
     }
 
-    private getCompleter (): PowerShellCompleter {
-        // Same PowerShell as the focused pane runs, when its profile names one
-        const command: string|undefined = (this.focusedTerminal()?.profile as any)?.options?.command
-        const executable = command && /pwsh(\.exe)?$/.test(command) ? command : 'pwsh'
-        if (this.completer?.executable !== executable) {
-            this.completer?.dispose()
-            this.completer = new PowerShellCompleter(executable)
+    /**
+     * Takes the inline suggestion: End, then Right at the end of the line,
+     * which is what accepts it in PSReadLine (ForwardChar), fish and
+     * zsh-autosuggestions. Without a suggestion it just moves to the end.
+     */
+    private acceptSuggestion (): void {
+        const buffer = this.focusedXterm()?.buffer.active as any
+        const line = buffer?.getLine(buffer.baseY + buffer.cursorY)
+        const after: string = line?.translateToString(true, buffer.cursorX) ?? ''
+        if (!after.trim()) {
+            this.showNotice('No suggestion to accept · keep typing, suggestions come from your history')
+            return
         }
-        return this.completer
+        this.typeIntoShell(KEY_END + KEY_RIGHT)
+    }
+
+    /** The PowerShell helper for wherever the focused pane's shell runs, or null outside a terminal */
+    private async getCompleter (): Promise<PowerShellCompleter|null> {
+        const target = await this.focusedTarget()
+        // Connections that have closed take their helpers with them
+        for (const [key, completer] of this.completers) {
+            if (!completer.target.alive()) {
+                completer.dispose()
+                this.completers.delete(key)
+            }
+        }
+        if (!target) {
+            return null
+        }
+        // Here: the same PowerShell as the focused pane runs, when its profile names one
+        const command: string|undefined = (this.focusedTerminal()?.profile as any)?.options?.command
+        const executable = target.kind !== 'local' ? 'pwsh' : command && /pwsh(\.exe)?$/.test(command) ? command : 'pwsh'
+        const key = `${target.key}\0${executable}`
+        let completer = this.completers.get(key)
+        if (!completer) {
+            completer = new PowerShellCompleter(target, executable)
+            this.completers.set(key, completer)
+        }
+        return completer
+    }
+
+    /** "Completing on aura…" when the pane is on another machine */
+    private where (completer: PowerShellCompleter): string {
+        return completer.target.host ? ` on ${completer.target.host}` : ''
     }
 
     private async openCompletions (): Promise<void> {
@@ -1400,10 +1712,14 @@ export class GamepadLayerService {
         }
 
         const generation = ++this.menuGeneration
-        this.showNotice('Completing…')
         let result: Awaited<ReturnType<PowerShellCompleter['complete']>>|null = null
         try {
-            result = await this.getCompleter().complete(prompt.input, prompt.cwd)
+            const completer = await this.getCompleter()
+            if (!completer) {
+                return
+            }
+            this.showNotice(`Completing${this.where(completer)}…`)
+            result = await completer.complete(prompt.input, prompt.cwd)
         } catch (err) {
             this.showNotice(`Completion failed: ${err.message ?? err}`)
             return
@@ -1423,6 +1739,12 @@ export class GamepadLayerService {
             getKeystrokes: () => erase + completionKeystrokes(match.text, match.type),
         })
         const children = result.matches.filter(x => x.group !== 'common').map(toNode)
+        // PowerShell never offers the parent folder. Add it when folders are on
+        // offer and the word so far is only ../ steps (so ../ then X gives ../..)
+        const ups = /^((?:\.\.[\\/])*)[^\\/]*$/.exec(prompt.input.slice(result.index))
+        if (ups && result.matches.some(x => x.type === 'ProviderContainer')) {
+            children.unshift(toNode({ text: ups[1] + '..', label: ups[1] + '..', type: 'ProviderContainer' }))
+        }
         const common = result.matches.filter(x => x.group === 'common').map(toNode)
         if (common.length) {
             // Like Get-Command -Syntax: one entry standing for Verbose, ErrorAction, ...
@@ -1437,10 +1759,16 @@ export class GamepadLayerService {
 
     private async openAliasMenu (): Promise<void> {
         const generation = ++this.menuGeneration
-        this.showNotice('Loading aliases…')
         let aliases: CompletionMatch[] = []
+        let where = ''
         try {
-            aliases = await this.getCompleter().aliases()
+            const completer = await this.getCompleter()
+            if (!completer) {
+                return
+            }
+            where = this.where(completer)
+            this.showNotice(`Loading aliases${where}…`)
+            aliases = await completer.aliases()
         } catch (err) {
             this.showNotice(`Could not list aliases: ${err.message ?? err}`)
             return
@@ -1450,7 +1778,7 @@ export class GamepadLayerService {
         }
         await this.openMenu([{
             label: 'Aliases',
-            title: 'PowerShell aliases',
+            title: `PowerShell aliases${where}`,
             children: aliases.map(x => ({ label: `${x.text} → ${x.label}`, insert: x.text })),
         }])
     }
@@ -1458,10 +1786,16 @@ export class GamepadLayerService {
     /** Functions grouped by where they come from: session/$PROFILE first, then each module */
     private async openFunctionMenu (): Promise<void> {
         const generation = ++this.menuGeneration
-        this.showNotice('Loading functions…')
         let functions: CompletionMatch[] = []
+        let where = ''
         try {
-            functions = await this.getCompleter().functions()
+            const completer = await this.getCompleter()
+            if (!completer) {
+                return
+            }
+            where = this.where(completer)
+            this.showNotice(`Loading functions${where}…`)
+            functions = await completer.functions()
         } catch (err) {
             this.showNotice(`Could not list functions: ${err.message ?? err}`)
             return
@@ -1478,7 +1812,7 @@ export class GamepadLayerService {
             Number(b === 'Session & $PROFILE') - Number(a === 'Session & $PROFILE') || a.localeCompare(b))
         await this.openMenu([{
             label: 'Functions',
-            title: 'Functions · session, $PROFILE, modules',
+            title: `Functions${where} · session, $PROFILE, modules`,
             children: sources.map(source => ({
                 label: `${source} (${bySource.get(source)!.length})`,
                 title: `Functions · ${source}`,
@@ -1499,11 +1833,32 @@ export class GamepadLayerService {
         return (this.focusedTerminal()?.frontend as any)?.xterm ?? null
     }
 
+    /**
+     * Dictated text as a paste: wrapped in bracketed paste markers when the
+     * program in the pane asked for them (Neovim always does; tmux passes
+     * them through), so it arrives as one paste, not as keys to execute
+     */
+    private pasteIntoPane (text: string): void {
+        const terminal = this.focusedTerminal()
+        if (!terminal) {
+            return
+        }
+        const data = terminal.frontend?.supportsBracketedPaste() ? `\x1b[200~${text}\x1b[201~` : text
+        this.zone.run(() => terminal.sendInput(data))
+    }
+
     private typeIntoShell (text: string): void {
         const terminal = this.focusedTerminal()
         if (terminal) {
             this.zone.run(() => terminal.sendInput(text))
         }
+    }
+
+    /** Where the focused pane's shell runs: here, a Tabby SSH profile's host, or the host of an `ssh` typed into it */
+    private async focusedTarget (): Promise<ShellTarget|null> {
+        const session: any = this.focusedTerminal()?.session
+        const ssh: SSHLike|null = typeof session?.ssh?.openExecChannel === 'function' ? session.ssh : null
+        return resolveTarget(ssh ? null : await this.focusedShellPID(), ssh, session?.ssh?.profile?.options?.host ?? null)
     }
 
     /** PID of the shell in the focused pane, for reading its environment */

@@ -1,16 +1,18 @@
 /**
  * tmux mode's checks: is tmux running in a pane, and is it installed where
- * that pane's shell runs (this machine, or the far end of an SSH session).
+ * that pane's shell runs (this machine, or the far end of an SSH session,
+ * Tabby's own or one typed into a local shell - see target.ts).
  */
 
 import { execFile } from 'child_process'
 import { constants, promises as fs } from 'fs'
 import * as path from 'path'
 
+import { ShellTarget, readProcessTable, shellQuote } from './target'
+
 /** Prints the first package manager found */
 const PACKAGE_MANAGER_PROBE = 'for pm in apt-get dnf yum apk pacman zypper brew; do command -v $pm >/dev/null 2>&1 && { echo $pm; break; }; done'
 const INSTALLED_PROBE = 'command -v tmux >/dev/null 2>&1 && echo yes || echo no'
-const REMOTE_TIMEOUT_MS = 8000
 
 const INSTALL_COMMANDS: Record<string, string> = {
     'apt-get': 'sudo apt-get install -y tmux',
@@ -20,15 +22,6 @@ const INSTALL_COMMANDS: Record<string, string> = {
     pacman: 'sudo pacman -S --noconfirm tmux',
     zypper: 'sudo zypper install -y tmux',
     brew: 'brew install tmux',
-}
-
-/** Tabby's SSH session object (tabby-ssh SSHSession), the part used here */
-export interface SSHLike {
-    openExecChannel: (command: string) => Promise<{
-        data$: { subscribe: (fn: (data: Uint8Array) => void) => unknown }
-        closed$: { subscribe: (fn: () => void) => unknown }
-        close: () => Promise<void>
-    }>
 }
 
 interface XtermScreen {
@@ -46,27 +39,11 @@ interface XtermScreen {
 
 /** PID of the tmux client (named "tmux" or "tmux: client") running under the shell, or null */
 export async function findLocalTmuxClient (shellPid: number): Promise<number|null> {
-    const children = new Map<number, number[]>()
-    const names = new Map<number, string>()
-    const entries = (await fs.readdir('/proc')).filter(x => /^\d+$/.test(x))
-    await Promise.all(entries.map(async entry => {
-        try {
-            const stat = await fs.readFile(`/proc/${entry}/stat`, 'utf-8')
-            // The name sits in parentheses and may itself contain spaces or ")"
-            const close = stat.lastIndexOf(')')
-            const name = stat.slice(stat.indexOf('(') + 1, close)
-            const parent = parseInt(stat.slice(close + 2).split(' ')[1])
-            const pid = parseInt(entry)
-            names.set(pid, name)
-            children.set(parent, [...children.get(parent) ?? [], pid])
-        } catch {
-            // Exited while we were looking
-        }
-    }))
+    const { processes, children } = await readProcessTable()
     const queue = [...children.get(shellPid) ?? []]
     while (queue.length) {
         const pid = queue.shift()!
-        if (names.get(pid)?.startsWith('tmux')) {
+        if (processes.get(pid)?.comm.startsWith('tmux')) {
             return pid
         }
         queue.push(...children.get(pid) ?? [])
@@ -115,28 +92,9 @@ export async function localTmuxInstalled (pathVariable: string): Promise<boolean
     return false
 }
 
-/** Runs a command on the SSH host on its own channel (nothing is typed into the pane) */
-export function runRemote (ssh: SSHLike, command: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('The SSH host did not answer in time')), REMOTE_TIMEOUT_MS)
-        ssh.openExecChannel(command).then(channel => {
-            let output = ''
-            channel.data$.subscribe(data => {
-                output += Buffer.from(data).toString('utf-8')
-            })
-            channel.closed$.subscribe(() => {
-                clearTimeout(timer)
-                resolve(output.trim())
-            })
-        }, err => {
-            clearTimeout(timer)
-            reject(err)
-        })
-    })
-}
-
-export async function remoteTmuxInstalled (ssh: SSHLike): Promise<boolean> {
-    return await runRemote(ssh, INSTALLED_PROBE) === 'yes'
+/** tmux on an SSH host (run on its own channel or connection; nothing is typed into the pane) */
+export async function remoteTmuxInstalled (target: ShellTarget): Promise<boolean> {
+    return await target.exec(INSTALLED_PROBE) === 'yes'
 }
 
 /** Runs tmux commands against the server and client a pane is showing */
@@ -144,10 +102,6 @@ export interface TmuxControl {
     run: (args: string[]) => Promise<string>
     /** The client's terminal, e.g. /dev/pts/4: names the client in -c options */
     clientTty: string
-}
-
-function shellQuote (value: string): string {
-    return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 /**
@@ -177,8 +131,8 @@ export async function localTmuxControl (clientPid: number, shellPid: number): Pr
 }
 
 /** An SSH pane: tmux runs on the host; the most recently active client is taken to be this pane */
-export async function remoteTmuxControl (ssh: SSHLike): Promise<TmuxControl|null> {
-    const run = (args: string[]) => runRemote(ssh, ['tmux', ...args].map(shellQuote).join(' ') + ' 2>&1')
+export async function remoteTmuxControl (target: ShellTarget): Promise<TmuxControl|null> {
+    const run = (args: string[]) => target.exec(['tmux', ...args].map(shellQuote).join(' ') + ' 2>&1')
     const clients = await run(['list-clients', '-F', '#{client_activity} #{client_tty}'])
     const latest = clients.split('\n')
         .map(line => line.split(' '))
@@ -265,9 +219,7 @@ export async function renameSession (control: TmuxControl, name: string, newName
 }
 
 /** The command that installs tmux where the pane's shell runs, or null if no known package manager */
-export async function installCommand (ssh: SSHLike|null): Promise<string|null> {
-    const manager = ssh
-        ? await runRemote(ssh, PACKAGE_MANAGER_PROBE)
-        : await new Promise<string>(resolve => execFile('sh', ['-c', PACKAGE_MANAGER_PROBE], (_err, stdout) => resolve(stdout.trim())))
+export async function installCommand (target: ShellTarget): Promise<string|null> {
+    const manager = await target.exec(PACKAGE_MANAGER_PROBE)
     return INSTALL_COMMANDS[manager] ?? null
 }

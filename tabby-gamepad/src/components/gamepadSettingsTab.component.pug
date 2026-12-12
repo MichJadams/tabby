@@ -35,3 +35,12 @@ p.text-muted In text mode, hold View and speak; letting go types what you said a
         [(ngModel)]='config.store.gamepad.deepgramModel',
         (ngModelChange)='config.save()'
     )
+
+.form-line
+    .header
+        .title Dictate in pass through
+        .description Hold View while in pass through to dictate; the words are pasted into the focused pane (Neovim gets them as a paste, also over SSH and tmux)
+    toggle(
+        [(ngModel)]='config.store.gamepad.passThroughDictation',
+        (ngModelChange)='config.save()'
+    )

@@ -77,6 +77,47 @@ const FILES_AND_DATA: MenuNode = {
     ],
 }
 
+const SHELL_ENVIRONMENT: MenuNode = {
+    label: 'Shell Environment & setup',
+    children: [
+        {
+            label: 'Help & discovery',
+            children: [
+                ...commands('Get-Help', 'Get-Command', 'Get-Member', 'Update-Help'),
+                // Windows only (a GUI); faded on Linux, where PowerShell doesn't have it
+                { label: 'Show-Command', dimmed: process.platform !== 'win32' },
+                ...commands('Get-Alias'),
+            ],
+        },
+        {
+            label: 'Variables',
+            children: [
+                ...commands('Get-Variable', 'Set-Variable', 'New-Variable', 'Remove-Variable', 'Clear-Variable'),
+                // The environment drive: typed with no trailing space, so the name
+                // (or X for tab completion) follows straight on, e.g. $env:PATH
+                { label: '$env:', getKeystrokes: () => '$env:' },
+            ],
+        },
+        {
+            label: 'Utilities',
+            children: commands('Get-Date', 'Set-Date', 'Get-Random', 'Start-Sleep'),
+        },
+        {
+            label: 'History & transcripts',
+            children: commands('Get-History', 'Invoke-History', 'Clear-History', 'Start-Transcript', 'Stop-Transcript', 'Clear-Host'),
+        },
+        {
+            label: 'Modules & packages',
+            children: commands('Get-Module', 'Import-Module', 'Remove-Module', 'Install-Module', 'Find-Module', 'Update-Module', 'Install-Package'),
+        },
+        {
+            // Variables PowerShell sets itself ("automatic variables" in its docs)
+            label: 'Automatic variables',
+            children: commands('$PROFILE', '$HOME', '$PWD', '$PSVersionTable', '$LASTEXITCODE'),
+        },
+    ],
+}
+
 /** Not filled in yet: they show as dimmed tiles and say so when picked */
 const placeholder = (label: string): MenuNode => ({ label, children: [] })
 
@@ -85,7 +126,7 @@ export const SHELL_MENU: MenuNode = {
     label: 'Commands',
     children: [
         FILES_AND_DATA,
-        placeholder('Shell Environment & setup'),
+        SHELL_ENVIRONMENT,
         placeholder('System Administration'),
         placeholder('Pipeline, output & Automation'),
     ],
