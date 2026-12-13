@@ -180,6 +180,22 @@ body.tabby-gamepad-tmux {
         scrollbar-width: none;
     }
 
+    // "Recent" above the pinned tiles, "All" between them and the usual ones
+    .grid-section {
+        grid-column: 1 / -1;
+        padding: 2px 4px 0;
+        color: #aaa;
+        font-size: 11px;
+        letter-spacing: .04em;
+        text-transform: uppercase;
+
+        &:not(:first-child) {
+            margin-top: 4px;
+            padding-top: 8px;
+            border-top: 1px solid rgba(255, 255, 255, .18);
+        }
+    }
+
     // Same tile look as the radial slices
     .cell {
         padding: 9px 10px;

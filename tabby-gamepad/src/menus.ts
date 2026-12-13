@@ -24,6 +24,8 @@ export interface MenuNode {
     action?: () => void
     /** Shown faded (still selectable), e.g. an option that can't work yet */
     dimmed?: boolean
+    /** The first N children are a separate "Recent" section (they also appear below) */
+    pinned?: number
 }
 
 const commands = (...names: string[]): MenuNode[] => names.map(label => ({ label }))

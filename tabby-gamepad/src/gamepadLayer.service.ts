@@ -4,6 +4,7 @@ import { BaseTerminalTabComponent } from 'tabby-terminal'
 
 import { ClipboardHistory, clipLabel } from './clipboardHistory'
 import { CompletionMatch, PowerShellCompleter, readPromptLine } from './completion'
+import { RecentPicks, isFileType, listedFolder } from './recentPicks'
 import { Dictation, resolveApiKey } from './dictation'
 import { Direction, GridMenu } from './gridMenu'
 import { RadialMenu } from './radialMenu'
@@ -280,6 +281,7 @@ export class GamepadLayerService {
     private noticeTimer: any = null
     /** One background PowerShell per place panes run (this machine, each SSH connection) */
     private completers = new Map<string, PowerShellCompleter>()
+    private recentPicks = new RecentPicks()
     /** Terminal mode: Expand or Rearrange, picked from the LT menu, until B */
     private paneTool: 'expand' | Rearrange | null = null
     /** Terminal mode: LB is held, so control is on the tab strip */
@@ -1568,6 +1570,7 @@ export class GamepadLayerService {
             accentText: { text: TEXT_ACCENT_TEXT, terminal: TERMINAL_ACCENT_TEXT, tmux: TMUX_ACCENT_TEXT }[this.mode as string] ?? SHELL_ACCENT_TEXT,
             highlighted: restore ?? (node.startAtEnd ? items.length - 1 : undefined),
             list: node.list,
+            pinned: node.pinned,
         })
         this.updateIndicator()
     }
@@ -1713,11 +1716,13 @@ export class GamepadLayerService {
 
         const generation = ++this.menuGeneration
         let result: Awaited<ReturnType<PowerShellCompleter['complete']>>|null = null
+        let host: string|null = null
         try {
             const completer = await this.getCompleter()
             if (!completer) {
                 return
             }
+            host = completer.target.host ?? null
             this.showNotice(`Completing${this.where(completer)}…`)
             result = await completer.complete(prompt.input, prompt.cwd)
         } catch (err) {
@@ -1734,9 +1739,16 @@ export class GamepadLayerService {
 
         // Like Tab: erase the partial word the completion replaces, then type it
         const erase = '\x7f'.repeat(Math.max(0, prompt.input.length - result.index))
+        // Files and folders picked here are remembered for the folder listed
+        const folder = listedFolder(prompt.cwd, prompt.input.slice(result.index), host)
         const toNode = (match: CompletionMatch): MenuNode => ({
             label: match.label,
-            getKeystrokes: () => erase + completionKeystrokes(match.text, match.type),
+            getKeystrokes: () => {
+                if (folder && isFileType(match.type) && !match.label.includes('..')) {
+                    this.recentPicks.record(folder, match.label)
+                }
+                return erase + completionKeystrokes(match.text, match.type)
+            },
         })
         const children = result.matches.filter(x => x.group !== 'common').map(toNode)
         // PowerShell never offers the parent folder. Add it when folders are on
@@ -1744,6 +1756,16 @@ export class GamepadLayerService {
         const ups = /^((?:\.\.[\\/])*)[^\\/]*$/.exec(prompt.input.slice(result.index))
         if (ups && result.matches.some(x => x.type === 'ProviderContainer')) {
             children.unshift(toNode({ text: ups[1] + '..', label: ups[1] + '..', type: 'ProviderContainer' }))
+        }
+        // Up to five recent picks on offer here, newest first, in a row of their own
+        let pinned = 0
+        if (folder) {
+            const files = result.matches.filter(x => x.group !== 'common' && isFileType(x.type))
+            const recent = this.recentPicks.get(folder)
+                .map(label => files.find(x => x.label === label))
+                .filter((x): x is CompletionMatch => !!x)
+            children.unshift(...recent.map(toNode))
+            pinned = recent.length
         }
         const common = result.matches.filter(x => x.group === 'common').map(toNode)
         if (common.length) {
@@ -1754,6 +1776,7 @@ export class GamepadLayerService {
             label: 'Completions',
             title: `Completions · ${prompt.input.trim()}`,
             children,
+            pinned,
         }])
     }
 
