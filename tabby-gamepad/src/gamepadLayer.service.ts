@@ -1650,14 +1650,14 @@ export class GamepadLayerService {
         // Pill colour follows the mode (the picker uses the terminal colour)
         const accent = this.picker ? null : this.mode
         // The pane outline colour says which mode is on; the pill only carries
-        // messages, live dictation and menu hints
+        // messages, the dictation state and menu hints
         if (this.picker) {
             text = null
         } else if (this.talk) {
-            const heard = this.talk.heard ? `“${this.talk.heard}”` : ''
+            // The words aren't echoed here while you speak (distracting); they're typed on release
             text = this.talk.finished
-                ? `🎙 Transcribing… ${heard}`
-                : `🎙 Listening… ${heard || 'speak now'} · release View to ${this.talk.purpose}`
+                ? '🎙 Transcribing…'
+                : `🎙 Listening… · release View to ${this.talk.purpose}`
         } else if (this.mode === 'terminal' && this.paneTool === 'expand') {
             text = this.notice ?? 'Expand · D-pad: grow the pane that way · stick: other pane · B / LT: done'
         } else if (this.mode === 'terminal' && this.paneTool instanceof Rearrange) {
