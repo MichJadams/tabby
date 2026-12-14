@@ -35,7 +35,7 @@ import { SSHGamepadForwarder } from './sshForward'
  *   Y           → zoom: the focused pane fills the tab (again to restore)
  *   B           → this pane's command history, newest at the bottom; A types one, B closes
  *   X           → close the focused pane
- *   RT          → Enter in the focused pane
+ *   RB          → Enter in the focused pane (not while a pane tool is open: Rearrange uses RB)
  *   hold LB     → tab bar: the tab strip lights up and the current tab is outlined, then
  *     left stick / D-pad left/right → move the outline (hold to keep going, wraps)
  *     A         → new tab (default profile); the outline moves to it
@@ -85,6 +85,10 @@ import { SSHGamepadForwarder } from './sshForward'
  * Start page (no tabs open, any mode): D-pad up/down highlights an entry, A opens it.
  * Selector lists (profiles, command palette...; any mode): D-pad/stick up/down move,
  * A = Enter, B = Escape. These take priority over everything else.
+ * Other dialogs (e.g. the SSH host key prompt; any mode): D-pad/stick move between
+ * the dialog's buttons, A presses the highlighted one, B = Escape (dismiss). These
+ * come right after selector lists. A changed host key starts on the last button
+ * (Disconnect), so a stray A can't accept it.
  *
  * Pane actions go through CommandService.runHotkey, the same code path as
  * the keyboard shortcuts.
@@ -167,6 +171,7 @@ const CLOSE_TAB_MENU = 'Close tab?'
 
 const START_PAGE_ENTRIES = 'start-page .list-group-item'
 const START_PAGE_HIGHLIGHT = 'tabby-gamepad-start-highlight'
+const MODAL_HIGHLIGHT = 'tabby-gamepad-modal-highlight'
 
 const DPAD_DIRECTIONS: [number, Direction][] = [
     [BTN_DPAD_UP, 'up'],
@@ -334,6 +339,9 @@ export class GamepadLayerService {
     private menuGeneration = 0
     /** Highlighted entry on the start page, or null when it isn't showing */
     private startPageIndex: number|null = null
+    /** The dialog the controller is driving, and which of its buttons is highlighted */
+    private modal: HTMLElement|null = null
+    private modalIndex = 0
     /** Text mode: where the cursor was when LT went down, while LT is held */
     private selectionAnchor: BufferPosition|null = null
     /** Text mode: the selected text, kept after LT is released so X can copy it */
@@ -485,6 +493,16 @@ export class GamepadLayerService {
             return
         }
 
+        // Any other dialog (ngb modal), e.g. the SSH host key prompt; the
+        // newest one if they're stacked
+        const modals = document.querySelectorAll<HTMLElement>('ngb-modal-window')
+        const modal = modals.length ? modals[modals.length - 1] : null
+        if (modal) {
+            this.handleModal(modal, pad, now)
+            return
+        }
+        this.modal = null
+
         // Tabby shows its start page when no tabs are open
         if (this.app.tabs.length === 0) {
             if (this.tabBar) {
@@ -524,6 +542,46 @@ export class GamepadLayerService {
         }
     }
 
+    /** Steps through a dialog's buttons (footer first), A clicks, B dismisses */
+    private handleModal (modal: HTMLElement, pad: PadSnapshot, now: number): void {
+        const visible = (selector: string) => Array.from(modal.querySelectorAll<HTMLButtonElement>(selector))
+            .filter(b => b.offsetParent !== null)
+        let buttons = visible('.modal-footer button:not([disabled])')
+        if (!buttons.length) {
+            buttons = visible('button:not([disabled])')
+        }
+        if (modal !== this.modal) {
+            this.modal = modal
+            // A changed host key is flagged with a danger alert: start on the
+            // safe choice (the last button, Disconnect)
+            this.modalIndex = modal.querySelector('.alert-danger') ? Math.max(0, buttons.length - 1) : 0
+        }
+        if (buttons.length) {
+            let index = Math.min(this.modalIndex, buttons.length - 1)
+            const back = pad.held(BTN_DPAD_UP) || pad.held(BTN_DPAD_LEFT) || pad.direction === 'up' || pad.direction === 'left'
+            const forward = pad.held(BTN_DPAD_DOWN) || pad.held(BTN_DPAD_RIGHT) || pad.direction === 'down' || pad.direction === 'right'
+            if (this.repeat('modal-back', back, now)) {
+                index = Math.max(0, index - 1)
+            }
+            if (this.repeat('modal-forward', forward, now)) {
+                index = Math.min(buttons.length - 1, index + 1)
+            }
+            this.modalIndex = index
+            // Re-applied every frame: Angular may re-render the buttons
+            buttons.forEach((b, i) => b.classList.toggle(MODAL_HIGHLIGHT, i === index))
+            if (pad.pressed(BTN_A)) {
+                const button = buttons[index]
+                this.zone.run(() => button.click())
+                return
+            }
+        }
+        if (pad.pressed(BTN_B)) {
+            this.zone.run(() => {
+                modal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+            })
+        }
+    }
+
     private handleStartPage (pad: PadSnapshot): void {
         const entries = Array.from(document.querySelectorAll<HTMLElement>(START_PAGE_ENTRIES))
         if (!entries.length) {
@@ -560,8 +618,9 @@ export class GamepadLayerService {
             this.handleTabBar(pad, now)
             return
         }
-        if (pad.pressed(BTN_RT)) {
-            // Enter in the focused pane, as in shell mode; an open history menu closes
+        if (pad.pressed(BTN_RB) && !this.paneTool) {
+            // Enter in the focused pane, as in shell mode; an open history menu closes.
+            // Not while a pane tool is open: Rearrange uses RB to cycle drop places
             this.closeMenu()
             this.typeIntoShell('\r')
             return
@@ -1612,7 +1671,7 @@ export class GamepadLayerService {
             const sessions = this.menu && this.menuPath[0]?.label === 'Sessions'
             text = this.notice ?? (sessions ? 'A enter · X kill · hold View and say a new name: rename · B close' : null)
         } else if (this.menu) {
-            const enter = { shell: ' · RB enter', text: ' · RB enter', terminal: ' · RT enter' }[this.mode as string] ?? ''
+            const enter = { shell: ' · RB enter', text: ' · RB enter', terminal: ' · RB enter' }[this.mode as string] ?? ''
             text = this.notice ?? `${this.menuPath.map(x => x.label).join(' › ')} · stick/D-pad: move · A select · B back${enter}`
         } else {
             text = this.notice

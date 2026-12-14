@@ -237,6 +237,11 @@ start-page .list-group-item.tabby-gamepad-start-highlight {
     background: rgba(74, 158, 255, .12);
 }
 
+// Dialogs (e.g. the SSH host key prompt): the button A would press
+ngb-modal-window button.tabby-gamepad-modal-highlight {
+    box-shadow: 0 0 0 3px var(--theme-primary, #4a9eff);
+}
+
 // Rearrange (terminal mode): the pane being moved stands out from the other labels
 split-tab-pane-label.tabby-gamepad-moving .rearrange-label {
     background: #3b82f6;
